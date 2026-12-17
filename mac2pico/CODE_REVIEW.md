@@ -173,3 +173,73 @@ marker 后用户复确认「现在好了」。设备 PB3210MGLC040371B / Shared 
   受保护·批准）、StereoCacheTest.kt（新）、build.gradle.kts（testOptions）。
 - 文档改动：StereoProbe/QuiltFrameImmersive/QuiltMemoryPolicy KDoc（D1–D3）、
   README §14（D4）、CODE_REVIEW §6/§7（本文件）、两 skill 会话日志追加。
+
+## 8. 2026-12-17 15:0x 会话 pass（quilt 切换提速 + 两个竞态修复 + GitHub 公开）
+
+> 用户裁决记录：① 切换提速方案**采纳**（「图片切换这块可以采取当前方案」）；
+> ② 仓库**公开**上传 GitHub（Jup33Q/pico-quilt-frame，仅代码+文档，MIT +
+> THIRD-PARTY-NOTICES：无 LG 源码复制，PICO SDK = 专有外部依赖）；
+> ③ rev 语义澄清（用户）：**reversed180 标签只影响物理栅格存储位置（flips
+> 映射），不影响 views→quilt 序号的逻辑顺序**——mono 与 stereo 必须共用
+> 同一 viewNumberToRaster 映射（本 pass 两个竞态修复皆源于违背此原则）。
+> 回归：87 tests / 0 failures（+QuiltMemoryPolicyTest 10）。
+
+### 8-1 切换提速（§1 全项落地，用户采纳）
+
+- **缓存跳过**：`startReceive` 先查 `quiltsDir()/name` + `.json`，后台 sha256
+  校验（14–34 MB 实测 13–34 ms）⇒ 命中直接 VERIFIED（`cache hit, skipping
+  transfer` 日志）；mismatch/异常 ⇒ 网络回退。实测切换 ~3.8 s → **<0.5 s**
+  （用户「切换速度更快了」）。
+- **last-tap-wins 队列**：传输期新请求不再丢弃（旧守卫 = 「快按无响应」根因），
+  保留最新名（`pending` StateFlow），当前流 VERIFIED 后单流续传（`drainPending`）。
+- **attach 预取不闪白**：`warmCenterTiles` 在几何重建前解码中心 blend 格
+  （实测 644 ms 真解码；旧流程空纹理窗口 ~300–600 ms 消除）。
+- **专门进度 icon**：`ProgressRing`（accent 弧 = 真实 received/total 比例）+
+  `IconQueue`（排队态三横条）+ 既有 ✓ ——三态（排队/传输/完成）齐全。
+- **分段计时日志**：startReceive→CONNECTING→MANIFEST→RECEIVED 全程 `+Xms`；
+  attach 链 prepareQuilt/warm/attach 分段；`memory:` 行 = 字节预算用量 + PSS +
+  降级级别 + 窗口三引用（实测 PSS 144–371 MB 波动正常）。
+- **QuiltMemoryPolicy 接线**（先补 10 单测再接线，用户前置要求）：L0 album
+  引用层（setAlbum ← sender LIST）/ L1 字节预算 LRU 取代计数 LRU
+  （decodedTiles/tileTextures，DECODED 24 MB / TEX 40 MB）/ L2 邻居引用 +
+  **预算门控中心格预取**（`prefetchNeighborQuilt`，neighborTiles 按 quilt 名
+  键控——视图号跨 quilt 会冲突，故绝不并入主缓存）/ trim-memory 降级阶梯
+  （NO_PREFETCH→SHRUNK→RESET，`onDegradeHook`）/ step() 消费 peekedNext
+  （窗口与 shuffle 序列一致）。
+
+### 8-2 flips 竞态修复（受保护 stereo 段，用户报「视差的左右反了」）
+
+- **根因**：stereo poll effect（声明在前）与 attach effect 同以
+  `quiltState.file/manifest` 为键重启；stereo 首次构建抢在 attach 更新
+  `renderer.flips` 之前 ⇒ 立体用**上一个 quilt 的 flips** 合成；
+  canonical↔reversed180 边界切换 ⇒ 栅格镜像 = 左右反。logcat 铁证：
+  `stereo v3` 光栅坐标与 variant flips 日志同毫秒、差一代
+  （style-contract BOTH 应 (3,3)/(3,4)，实建 (3,4)/(3,3)）。
+  **此 bug 早于提速存在**（14:42:21 日志同款），canonical-only 切换时不显形。
+- **修复**：stereo effect 顶部用**自己的 manifest** 派生 flips
+  （`QuiltController.flipsFor(manifest.name)`，与 attach 同源），不再读
+  `renderer.flips`；每 effect 运行一次（poll 循环零 flipsFor  spam）。
+- **用户复确认**：「现在的视差对了」+ rev 语义澄清（见卷首 ③）。
+
+### 8-3 鬼影修复（mono warm 路径，用户报「鬼影没有解决/上一章残留」）
+
+- **根因**：`decodedTiles` 只按视图号键控、原仅在 buildFrameGeometry（更晚）
+  清空 ⇒ `warmCenterTiles` 的 ready 轮询**瞬间命中上一 quilt 的 stale 中心格**
+  （日志「warm ready in 1ms」+ attach 时 decoded=4608KB=上一张 576 档 tiles，
+  而新 quilt 是 960 档 ⇒ 铁证）⇒ attachQuiltAssets 把 stale tiles carry 过
+  重建 ⇒ 新相框显示上一 quilt 中心格，且新 quilt 自己的解码被 generation
+  bump 丢弃 ⇒ **鬼影链**（每次切换延续）。与 §7-1 stereo stale-cache 同 bug 类。
+- **修复**：`prepareQuilt` 内（warm 之前）`tileGeneration++` + 清
+  tileInFlight/decodedTiles + 预算 resetUsage（邻居字节重计）⇒ warm 轮询等待
+  新 quilt 真解码（实测 644 ms）；在途旧解码被 bump 丢弃。
+- **用户复确认**：鬼影消失（「1」= 选项 1 ✓）。
+
+### 8-4 回归与改动清单
+
+- 87 tests / 0 failures（+QuiltMemoryPolicyTest 10；StereoCacheTest 2 在 §7）。
+- 代码：QuiltController（缓存跳过/队列/窗口/计时/trim）、QuiltFrameRenderer
+  （字节预算 LRU/warm/邻居预取/降级/prepareQuilt 失效）、QuiltFrameStage
+  （warm 接线/hooks/三态 icon/setAlbum/stereo flips 竞态修复）、QuiltUi
+  （ProgressRing/IconQueue）、QuiltMemoryPolicyTest（新）。
+- **mono 视差数学（M0 只读）与 stereo 视觉语义零改动**；提速全部在缓存/
+  调度/UI 层。

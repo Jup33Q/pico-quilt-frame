@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -26,7 +27,10 @@ import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
 import com.pico.quilt.app.core.ParallaxCore
+import com.pico.quilt.app.core.QuiltMemoryPolicy
 import com.pico.quilt.app.net.QuiltManifest
+import com.pico.quilt.app.net.QuiltController
+import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.cos
@@ -75,7 +79,6 @@ class QuiltFrameRenderer {
         const val DISPLAY_HEIGHT = 0.72f // quilt display height (metres)
         private const val BORDER_THICKNESS = 0.05f
         private const val BORDER_DEPTH = 0.035f
-        private const val TILE_TEX_LRU = 6
 
         // CONTENT ANCHOR — WindowContainer placement (Shared Space fix,
         // 2026-12-17; SHARESPACE_DESIGN §3 R3/R4): inside a
@@ -103,9 +106,12 @@ class QuiltFrameRenderer {
          */
         const val DEBUG_FIXED_FU = -1f
 
-        /** Decoded-tile bitmap cache bound (per quilt); bounds heap at
-         *  ~6 × tileW×tileH×4 bytes (≈39 MB at the 960×1707 tier). */
-        private const val TILE_BITMAP_CACHE = 8
+        // Switch-speedup §1-6 (2026-12-17): the old COUNT-based cache bounds
+        // (TILE_TEX_LRU=6 / TILE_BITMAP_CACHE=8) are REPLACED by byte budgets
+        // owned by QuiltMemoryPolicy (DECODED ≈24 MB / TEX ≈40 MB defaults,
+        // device-tunable): a count bound is far too coarse across tile tiers
+        // (~6.5 MB/tile at 960×1707 ⇒ 39–52 MB; tiny at small tiers). The
+        // budgets also gate the neighbour prefetch and the degrade ladder.
     }
 
     /** Head-mapping config (±18° yaw / ±25° pitch / ±3° roll / strength 1). */
@@ -171,11 +177,32 @@ class QuiltFrameRenderer {
         Thread(r, "quilt-tile-decode").apply { isDaemon = true }
     }
 
-    /** view n → decoded tile bitmap (final form incl. tileCropFlipV). */
-    private val decodedTiles = object : LinkedHashMap<Int, Bitmap>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Bitmap>?): Boolean =
-            size > TILE_BITMAP_CACHE
-    }
+    /**
+     * view n → decoded tile bitmap (final form incl. tileCropFlipV). Access-
+     * order so the iterator head = least-recently-used (eviction order). Byte
+     * accounting lives in [QuiltController.memoryPolicy] (switch-speedup §1-6),
+     * NOT in a count bound.
+     */
+    private val decodedTiles = LinkedHashMap<Int, Bitmap>(8, 0.75f, true)
+
+    /** view n → uploaded texture's byte count (byte-budget eviction input). */
+    private val texEntryBytes = HashMap<Int, Long>()
+
+    /**
+     * L2 neighbour prefetch (switch-speedup §1-6): the successor quilt's two
+     * centre tiles, decoded AHEAD of the switch so attaching it skips the
+     * centre-tile decode wait. Keyed by quilt NAME — view numbers collide
+     * across quilts, so a flat view-keyed cache would be the stale-tile bug
+     * class all over again (CODE_REVIEW §7-1). At most ONE quilt is held here
+     * (replaced on each new prefetch); bytes count against the decoded budget.
+     */
+    private val neighborTiles = HashMap<String, MutableMap<Int, Bitmap>>()
+
+    /** View numbers warmed by [warmCenterTiles], carried across the rebuild. */
+    private var warmTargets: Set<Int>? = null
+
+    /** The quilt file currently prepared (RESET-degrade restart source). */
+    private var currentQuiltFile: File? = null
 
     /** Views whose decode is in flight (dedup). Guarded by this set. */
     private val tileInFlight = HashSet<Int>()
@@ -340,11 +367,21 @@ class QuiltFrameRenderer {
         tapEntity?.destroy(); tapEntity = null
         tileTextures.values.forEach { runCatching { it.close() } }
         tileTextures.clear(); texLru.clear()
+        texEntryBytes.clear()
         texAView = -1; texBView = -1
         // invalidate in-flight decodes and drop the previous quilt's bitmaps
         tileGeneration++
         synchronized(tileInFlight) { tileInFlight.clear() }
         synchronized(decodedTiles) { decodedTiles.clear() }
+        // Byte-budget accounting resets with the caches (switch-speedup §1-6).
+        // NEIGHBOR tiles survive a switch (they belong to the SUCCESSOR), so
+        // their bytes are re-admitted after the reset instead of being lost.
+        val neighborBytes: Long = synchronized(neighborTiles) {
+            neighborTiles.values.sumOf { m -> m.values.sumOf { it.byteCount.toLong() } }
+        }
+        QuiltController.memoryPolicy.decoded.resetUsage()
+        if (neighborBytes > 0) QuiltController.memoryPolicy.decoded.admit(neighborBytes)
+        QuiltController.memoryPolicy.tex.resetUsage()
         matA?.let { runCatching { it.close() } }; matA = null
         matB?.let { runCatching { it.close() } }; matB = null
 
@@ -474,6 +511,7 @@ class QuiltFrameRenderer {
     fun prepareQuilt(file: File, manifest: QuiltManifest) {
         this.manifest = manifest
         pendingQuiltFile = file
+        currentQuiltFile = file
         val m = manifest
         // Display aspect = the SINGLE-TILE aspect (tileWidth/tileHeight), NOT the
         // full-grid aspect. The frame opening shows ONE view (a single tile blended
@@ -494,12 +532,73 @@ class QuiltFrameRenderer {
         }
         regionDecoder = dec
         Log.i(TAG, "quilt region decoder ready: ${m.name} ${dec.width}x${dec.height}")
+        // ── ghost fix (2026-12-17 15:1x, user report "鬼影没有解决") ──────────
+        // decodedTiles is keyed by VIEW NUMBER only and used to be cleared
+        // solely in buildFrameGeometry (which runs LATER, in attach). The
+        // warm path (warmCenterTiles) then hit the PREVIOUS quilt's stale
+        // centre tiles instantly ("ready in 1ms"), attachQuiltAssets carried
+        // them across the rebuild, and this quilt's own decode was dropped by
+        // the generation bump ⇒ the new frame showed the previous quilt's
+        // centre tiles — the ghost chain (same bug class as the stereo
+        // stale-cache, CODE_REVIEW §7-1, now in the mono warm path).
+        // Fix: invalidate here — BEFORE warm/prefetch can mistake old tiles
+        // for new ones — so warmCenterTiles' readiness poll waits for THIS
+        // quilt's real decodes, and in-flight previous-quilt decodes are
+        // dropped by the generation bump.
+        tileGeneration++
+        synchronized(tileInFlight) { tileInFlight.clear() }
+        synchronized(decodedTiles) {
+            decodedTiles.clear()
+            // Consume THIS quilt's neighbour prefetch (decoded while it was
+            // the "next"): its centre tiles land straight in the working set.
+            // Byte accounting: resetUsage() wipes everything, then re-admit
+            // the neighbour bytes that survive (consumed + other entries).
+            val consumed = synchronized(neighborTiles) { neighborTiles.remove(m.name) }
+            val otherNeighborBytes = synchronized(neighborTiles) {
+                neighborTiles.values.sumOf { mm -> mm.values.sumOf { it.byteCount.toLong() } }
+            }
+            QuiltController.memoryPolicy.decoded.resetUsage()
+            var admit = otherNeighborBytes
+            if (consumed != null && consumed.isNotEmpty()) {
+                consumed.forEach { (n, bmp) -> decodedTiles[n] = bmp }
+                admit += consumed.values.sumOf { it.byteCount.toLong() }
+                Log.i(TAG, "neighbour prefetch consumed: ${m.name} views=${consumed.keys}")
+            }
+            if (admit > 0) QuiltController.memoryPolicy.decoded.admit(admit)
+        }
     }
 
     /** MAIN thread: (re)build frame geometry for the prepared quilt. */
     fun attachQuiltAssets() {
         val m = manifest ?: return
+        // Switch-speedup §1-3: carry the tiles warmed by warmCenterTiles()
+        // across the geometry rebuild — buildFrameGeometry clears the caches
+        // to free the OLD quilt's resources, but the warmed ones BELONG to the
+        // new quilt. Re-admitted under the byte budget so the first frame is
+        // textured (no white flash window).
+        val carried = synchronized(decodedTiles) {
+            val t = warmTargets
+            warmTargets = null
+            if (t == null) emptyMap<Int, Bitmap>() else decodedTiles.filterKeys { it in t }
+        }
         buildFrameGeometry(displayW, displayH)
+        if (carried.isNotEmpty()) {
+            val budget = QuiltController.memoryPolicy.decoded
+            synchronized(decodedTiles) {
+                carried.forEach { (n, bmp) ->
+                    val bytes = bmp.byteCount.toLong()
+                    while (budget.evictionNeededFor(bytes) > 0) {
+                        val it = decodedTiles.entries.iterator()
+                        if (!it.hasNext()) break
+                        val eldest = it.next()
+                        budget.release(eldest.value.byteCount.toLong())
+                        it.remove()
+                    }
+                    decodedTiles[n] = bmp
+                    budget.admit(bytes)
+                }
+            }
+        }
         val flipsStr = when (flips) {
             null -> "canonical"
             ParallaxCore.Flips.BOTH -> "reversed180(BOTH)"
@@ -510,6 +609,20 @@ class QuiltFrameRenderer {
         }
         statusText = "M1.3 ${m.name} (${m.cols}x${m.rows}, nMax ${m.nMax}, $flipsStr)"
         Log.i(TAG, "quilt attached: ${m.name} display ${displayW}x${displayH} m flips=$flipsStr")
+        // Switch-speedup §1-6 measurement: budget usage + process PSS at every
+        // switch (historical reference: TOTAL PSS ≈344 MB @960 tier).
+        // Debug.getPss() = native process PSS in KB (the getRuntimeStats()
+        // overload returns a String map, NOT a stats object — verified via
+        // javap on android-35).
+        val pssKb = runCatching { Debug.getPss() }.getOrNull()
+        val pol = QuiltController.memoryPolicy
+        Log.i(
+            TAG,
+            "memory: decoded=${pol.decoded.usedBytes / 1024}/${pol.decoded.limitBytes / 1024}KB " +
+                "tex=${pol.tex.usedBytes / 1024}/${pol.tex.limitBytes / 1024}KB " +
+                "pss≈${(pssKb ?: -1L) / 1024}MB degrade=${pol.degradeLevel} " +
+                "window=[${pol.previousName ?: "—"}/${pol.currentName ?: "—"}/${pol.nextName ?: "—"}]",
+        )
     }
 
     /**
@@ -538,12 +651,23 @@ class QuiltFrameRenderer {
     private fun uploadTileTexture(n: Int, bmp: Bitmap): TextureResource? {
         tileTextures[n]?.let { return it }
         val tex = TextureResource(bmp).also { it.toGlobal() }
+        // Byte-budget eviction (switch-speedup §1-6): drop oldest TEXTURES
+        // until the incoming tile fits the tex budget. Evicted bitmaps are
+        // NOT recycled — a TextureResource may still reference their pixels
+        // (the old count-based path also only dropped references).
+        val budget = QuiltController.memoryPolicy.tex
+        val bytes = bmp.byteCount.toLong()
+        while (budget.evictionNeededFor(bytes) > 0 && texLru.isNotEmpty()) {
+            val old = texLru.removeFirst()
+            if (old != n) {
+                budget.release(texEntryBytes.remove(old) ?: 0L)
+                tileTextures.remove(old)?.let { runCatching { it.close() } }
+            }
+        }
         tileTextures[n] = tex
         texLru.addLast(n)
-        while (texLru.size > TILE_TEX_LRU) {
-            val old = texLru.removeFirst()
-            if (old != n) tileTextures.remove(old)?.let { runCatching { it.close() } }
-        }
+        texEntryBytes[n] = bytes
+        budget.admit(bytes)
         Log.d(TAG, "tile tex built: view $n")
         return tex
     }
@@ -558,6 +682,13 @@ class QuiltFrameRenderer {
      */
     private fun prefetchNeighborhood(i0: Int, i1: Int) {
         val m = manifest ?: return
+        // Degrade ladder (switch-speedup §1-6): NO_PREFETCH/RESET stop all
+        // prefetching; SHRUNK keeps it under the halved budgets.
+        when (QuiltController.memoryPolicy.degradeLevel) {
+            QuiltMemoryPolicy.Degrade.NO_PREFETCH,
+            QuiltMemoryPolicy.Degrade.RESET, -> return
+            else -> {}
+        }
         val last = ParallaxCore.nMax(m.cols, m.rows)
         val candidates = linkedSetOf(i0 - 1, i0 + 1, i1 - 1, i1 + 1)
         for (n in candidates) {
@@ -617,7 +748,7 @@ class QuiltFrameRenderer {
             val dropped = synchronized(decodedTiles) {
                 if (gen != tileGeneration) true
                 else {
-                    decodedTiles[n] = out
+                    admitDecodedTileLocked(n, out)
                     false
                 }
             }
@@ -632,6 +763,159 @@ class QuiltFrameRenderer {
                 if (blendI0 == n || blendI1 == n) uploadTileTexture(n, out)
             }
         }
+    }
+
+    /**
+     * Byte-budget admission for decodedTiles (caller holds the decodedTiles
+     * lock): evict least-recently-used tiles until [bmp] fits the DECODED
+     * budget, then insert. Evicted bitmaps are dropped WITHOUT recycle() —
+     * an uploaded TextureResource may still reference their pixels (same
+     * discipline as the old count-based eviction; GC reclaims).
+     */
+    private fun admitDecodedTileLocked(n: Int, bmp: Bitmap) {
+        val budget = QuiltController.memoryPolicy.decoded
+        val bytes = bmp.byteCount.toLong()
+        while (budget.evictionNeededFor(bytes) > 0) {
+            val it = decodedTiles.entries.iterator()
+            if (!it.hasNext()) break
+            val eldest = it.next()
+            budget.release(eldest.value.byteCount.toLong())
+            it.remove()
+        }
+        decodedTiles[n] = bmp
+        budget.admit(bytes)
+    }
+
+    /**
+     * Switch-speedup §1-3 (attach prefetch / no white flash): decode the two
+     * blend cells the opening will show FIRST (current head pose; centre cells
+     * when no pose yet) BEFORE [attachQuiltAssets] rebuilds the geometry, so
+     * the first textured frame is immediate — the old flow left the opening
+     * untextured (white) for ~300-600 ms while the worker decoded. Waits up to
+     * [timeoutMs] for both tiles; returns false on timeout (attach proceeds
+     * anyway — the per-frame ensureTileTexture path still fills in).
+     * IO/background thread (polls the synchronized cache).
+     */
+    suspend fun warmCenterTiles(timeoutMs: Long): Boolean {
+        val m = manifest ?: return false
+        val targets = if (blendI0 >= 0 && blendI1 >= 0) {
+            setOf(blendI0, blendI1)
+        } else {
+            val center = ParallaxCore.nMax(m.cols, m.rows) / 2
+            val blend = ParallaxCore.blendAt(center.toDouble(), m.cols, m.rows, flips)
+            setOf(blend.cells[0].n, blend.cells[1].n)
+        }
+        warmTargets = targets
+        for (n in targets) requestTileDecode(n)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val ready = synchronized(decodedTiles) { targets.all { decodedTiles.containsKey(it) } }
+            if (ready) {
+                Log.i(TAG, "warm centre tiles ready: $targets")
+                return true
+            }
+            delay(20)
+        }
+        Log.i(TAG, "warm centre tiles timeout after ${timeoutMs}ms: $targets")
+        return false
+    }
+
+    /**
+     * Switch-speedup §1-6 L2 neighbour prefetch: while the current quilt is
+     * displayed, decode the SUCCESSOR's two centre tiles (only when the
+     * successor is already on disk AND the byte budget has headroom —
+     * [QuiltMemoryPolicy.canPrefetch] — so "neighbours never hold full data"
+     * and the memory window both hold). Held in [neighborTiles] keyed by name;
+     * consumed by [prepareQuilt] when the successor becomes current. Any
+     * thread; one short-lived daemon thread per prefetch.
+     */
+    fun prefetchNeighborQuilt(name: String) {
+        val policy = QuiltController.memoryPolicy
+        if (policy.degradeLevel != QuiltMemoryPolicy.Degrade.NORMAL) {
+            Log.i(TAG, "neighbor prefetch skipped (degrade=${policy.degradeLevel})")
+            return
+        }
+        val file = QuiltController.cachedFile(name) ?: return // not on disk: nothing to prefetch
+        val json = File(file.parentFile, "$name.json")
+        if (!json.isFile) return
+        val m = runCatching { QuiltManifest.fromJson(json.readText()) }.getOrNull() ?: return
+        // Registry flips resolved ONCE (flipsFor logs per call — the old
+        // double call inside the decode loop spammer 3 log lines per prefetch).
+        val nFlips = QuiltController.flipsFor(name)
+        val tileBytes = m.tileWidth.toLong() * m.tileHeight * 4L
+        if (!policy.canPrefetch(tileBytes * 2)) {
+            Log.i(TAG, "neighbor prefetch skipped (budget headroom ${policy.decoded.headroom()}B < ${tileBytes * 2}B)")
+            return
+        }
+        // At most ONE neighbour held: replace any previous (releasing its bytes).
+        synchronized(neighborTiles) {
+            val it = neighborTiles.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                e.value.values.forEach { b -> policy.decoded.release(b.byteCount.toLong()) }
+                it.remove()
+            }
+        }
+        Thread({
+            runCatching {
+                val dec = BitmapRegionDecoder.newInstance(file.absolutePath, false) ?: return@runCatching
+                val center = ParallaxCore.nMax(m.cols, m.rows) / 2
+                val blend = ParallaxCore.blendAt(center.toDouble(), m.cols, m.rows, nFlips)
+                val out = mutableMapOf<Int, Bitmap>()
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inMutable = true
+                }
+                for (n in listOf(blend.cells[0].n, blend.cells[1].n)) {
+                    val vr = ParallaxCore.viewNumberToRaster(n.toDouble(), m.cols, m.rows, nFlips)
+                    val bmp = dec.decodeRegion(
+                        Rect(vr.rc * m.tileWidth, vr.rr * m.tileHeight, (vr.rc + 1) * m.tileWidth, (vr.rr + 1) * m.tileHeight),
+                        opts,
+                    ) ?: continue
+                    out[n] = bmp
+                }
+                dec.recycle()
+                if (out.isEmpty()) return@runCatching
+                synchronized(neighborTiles) {
+                    // re-check budget with ACTUAL bytes (estimate may differ)
+                    val bytes = out.values.sumOf { it.byteCount.toLong() }
+                    if (policy.decoded.usedBytes + bytes > policy.decoded.limitBytes) {
+                        out.values.forEach { it.recycle() }
+                        Log.i(TAG, "neighbor prefetch dropped (actual $bytes B over budget)")
+                        return@runCatching
+                    }
+                    neighborTiles[name] = out
+                    policy.decoded.admit(bytes)
+                    Log.i(TAG, "neighbor prefetch ok: $name views=${out.keys} ${bytes / 1024}KB")
+                }
+            }.onFailure {
+                Log.w(TAG, "neighbor prefetch failed for $name: ${it.message}")
+            }
+        }, "quilt-neighbor-prefetch").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * RESET-degrade action (switch-speedup §1-6 ladder step 3): drop ALL
+     * decoded state (textures/caches/neighbor) and restart the CURRENT quilt
+     * from its file. Called by the stage via [QuiltController.onDegradeHook].
+     * Main thread expected (geometry rebuild); prepare runs on Main too —
+     * region-decoder creation is cheap (no pixel decode).
+     */
+    fun hardResetToCurrentQuilt() {
+        val m = manifest ?: return
+        val f = currentQuiltFile ?: return
+        Log.i(TAG, "memory RESET: dropping all decoded state, restarting ${m.name}")
+        synchronized(neighborTiles) { neighborTiles.clear() } // bytes dropped with resetUsage below
+        tileGeneration++
+        synchronized(tileInFlight) { tileInFlight.clear() }
+        tileTextures.values.forEach { runCatching { it.close() } }
+        tileTextures.clear(); texLru.clear(); texEntryBytes.clear()
+        texAView = -1; texBView = -1
+        synchronized(decodedTiles) { decodedTiles.clear() }
+        QuiltController.memoryPolicy.decoded.resetUsage()
+        QuiltController.memoryPolicy.tex.resetUsage()
+        prepareQuilt(f, m)
+        attachQuiltAssets()
     }
 
     /** Per-frame head application (SpatialView update). */
@@ -753,10 +1037,15 @@ class QuiltFrameRenderer {
      */
     fun release() {
         tileTextures.values.forEach { runCatching { it.close() } }
-        tileTextures.clear(); texLru.clear()
+        tileTextures.clear(); texLru.clear(); texEntryBytes.clear()
         tileGeneration++
         synchronized(tileInFlight) { tileInFlight.clear() }
         synchronized(decodedTiles) { decodedTiles.clear() }
+        synchronized(neighborTiles) { neighborTiles.clear() }
+        warmTargets = null
+        currentQuiltFile = null
+        QuiltController.memoryPolicy.decoded.resetUsage()
+        QuiltController.memoryPolicy.tex.resetUsage()
         runCatching { tileExecutor.shutdownNow() }
         matA?.let { runCatching { it.close() } }
         matB?.let { runCatching { it.close() } }

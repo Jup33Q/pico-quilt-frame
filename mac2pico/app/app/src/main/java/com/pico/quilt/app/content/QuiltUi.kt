@@ -361,6 +361,69 @@ fun Spinner(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color = Pico
     }
 }
 
+/**
+ * Transfer progress ring (switch-speedup §1-5, user 2026-12-17 13:5x "专门
+ * icon 显示传输进度"): the accent arc sweep = received/total fraction over a
+ * faint full-circle track — a REAL percentage ring (the old fixed Spinner
+ * implied progress it didn't have). Accent = active state per design token
+ * discipline (§2: accent only while transferring). Indeterminate states keep
+ * using [Spinner] (e.g. the dropdown's album fetch).
+ */
+@Composable
+fun ProgressRing(
+    modifier: Modifier = Modifier,
+    fraction: Float,
+    size: Dp = 18.dp,
+    color: Color = QuiltTokens.accent,
+) {
+    val f = fraction.coerceIn(0f, 1f)
+    val density = LocalDensity.current
+    val sPx = with(density) { size.toPx() }
+    val strokePx = with(density) { 2.dp.toPx() }
+    Canvas(modifier.size(size)) {
+        val inset = strokePx / 2 + 0.5f
+        val arcSize = Size(sPx - inset * 2, sPx - inset * 2)
+        // track: full circle at low alpha (the "remaining" part)
+        drawCircle(
+            color = color.copy(alpha = 0.18f),
+            radius = (sPx - strokePx) / 2f,
+            center = center,
+            style = Stroke(width = strokePx),
+        )
+        // progress: from 12 o'clock, clockwise, sweep = fraction of 360°
+        drawArc(
+            color = color,
+            startAngle = -90f,
+            sweepAngle = 360f * f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+        )
+    }
+}
+
+/**
+ * Queue icon (switch-speedup §1-5, last-tap-wins state): three stacked bars =
+ * "waiting in line for the single transfer stream". Shown DIMMED (caller
+ * passes labelSecondary) — the active state is the [ProgressRing]. Hand-rolled
+ * per the vectorIcon convention (SDK ships no icon library).
+ */
+@Composable
+fun IconQueue(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color = PicoTheme.colorScheme.labelPrimary) {
+    Canvas(modifier.size(size)) {
+        vectorIcon(
+            color,
+            2.2.dp,
+            listOf(
+                listOf(4f, 7f, 20f, 7f),
+                listOf(4f, 12f, 20f, 12f),
+                listOf(4f, 17f, 14f, 17f), // short bottom bar = "pending" accent-free hint
+            ),
+        )
+    }
+}
+
 // ── press feedback + icon button ────────────────────────────────────────────
 
 /** Box with pressed feedback (scale 0.94 + 6% tint), no material ripple dep. */

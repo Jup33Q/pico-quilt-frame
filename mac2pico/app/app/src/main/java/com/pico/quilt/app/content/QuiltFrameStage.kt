@@ -63,6 +63,7 @@ import com.pico.quilt.app.net.QuiltController
 import com.pico.quilt.app.platform.NativeEyeProbe
 import com.pico.quilt.app.render.QuiltFrameRenderer
 import com.pico.quilt.app.core.VariantRegistry
+import com.pico.quilt.app.core.QuiltMemoryPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
@@ -157,6 +158,18 @@ fun QuiltFrameStage() {
         val file = quiltState.file
         val manifest = quiltState.manifest
         if (stereoProbe.isEmpty() || file == null || manifest == null) return@LaunchedEffect
+        // ── flips race fix (2026-12-17 15:0x, user report "视差的左右反了") ──
+        // Derive the flips from THIS effect's own manifest — the same registry
+        // source the attach effect uses — instead of reading renderer.flips.
+        // WHY: this effect (declared first) restarts on every quilt change and
+        // its first poll iteration can build BEFORE the attach effect updates
+        // renderer.flips for the new quilt ⇒ the stereo was composited with
+        // the PREVIOUS quilt's flips; on a canonical↔reversed180 boundary the
+        // raster mirrors ⇒ left/right-reversed stereo (logcat evidence:
+        // "stereo v3" raster coords in the same millisecond as the variant
+        // flip log, one generation stale). Capturing once per effect run also
+        // keeps flipsFor() out of the 100 ms poll loop.
+        val stereoFlips = QuiltController.flipsFor(manifest.name)
         var lastBuildAt = 0L
         // Diagnostic polling loop: rebuild only when the per-eye cell pair
         // changes AND the min-interval gate passed (decode+PNG round-trip is
@@ -171,9 +184,9 @@ fun QuiltFrameStage() {
                 StereoProbe.pairChanged(stereoPair, pair) &&
                 now - lastBuildAt >= StereoProbe.MIN_REBUILD_INTERVAL_MS
             ) {
-                val bmp = StereoProbe.buildBitmap(
-                    file, manifest, renderer.flips, pair.first, pair.second,
-                )
+            val bmp = StereoProbe.buildBitmap(
+                file, manifest, stereoFlips, pair.first, pair.second,
+            )
                 if (bmp != null) {
                     stereoPair = pair
                     stereoBitmap = bmp
@@ -342,6 +355,21 @@ fun QuiltFrameStage() {
             // decode off the main thread (bitmap decode is pure CPU work)
             runCatching { withContext(Dispatchers.IO) { renderer.prepareQuilt(file, manifest) } }
                 .onFailure { android.util.Log.e("QuiltFrame", "prepareQuilt failed", it) }
+            // Switch-speedup §1-3 (attach prefetch / no white flash): warm the
+            // two centre blend cells BEFORE the geometry rebuild, so the first
+            // textured frame is immediate — the old flow left the opening
+            // untextured (white) ~300-600 ms while the worker decoded. The
+            // warmed tiles are carried across the rebuild (renderer.
+            // attachQuiltAssets); on timeout the attach proceeds anyway and
+            // the per-frame ensureTileTexture path fills in.
+            val tWarm0 = System.currentTimeMillis()
+            val warmed = withContext(Dispatchers.IO) {
+                runCatching { renderer.warmCenterTiles(WARM_CENTER_TIMEOUT_MS) }.getOrDefault(false)
+            }
+            android.util.Log.i(
+                "QuiltFrame",
+                "warm centre tiles=${if (warmed) "ok" else "timeout"} in ${System.currentTimeMillis() - tWarm0}ms",
+            )
             // SDK texture/material creation must stay on the main thread
             withContext(Dispatchers.Main) {
                 runCatching { renderer.attachQuiltAssets() }
@@ -353,6 +381,13 @@ fun QuiltFrameStage() {
     // ── M1.3 link: album probe on stage entry + watchdog ─────────────────────
     LaunchedEffect(Unit) {
         QuiltController.startWatchdog()
+        // Switch-speedup §1-6 wiring: neighbour prefetch (successor's centre
+        // tiles, budget-gated) + the memory-pressure degrade ladder hook
+        // (RESET ⇒ renderer drops all decoded state and restarts current).
+        QuiltController.neighborPrefetchHook = { name -> renderer.prefetchNeighborQuilt(name) }
+        QuiltController.onDegradeHook = { d ->
+            if (d == QuiltMemoryPolicy.Degrade.RESET) renderer.hardResetToCurrentQuilt()
+        }
         // M1.3 fix: re-attach the last quilt from the local cache BEFORE waiting
         // for a selection — an emulator/app restart used to leave a blank
         // opening (nothing was ever re-attached from files/quilts/).
@@ -377,6 +412,21 @@ fun QuiltFrameStage() {
         }
     }
 
+    // Switch-speedup §1-6 L0: keep the memory policy's album reference layer
+    // in sync with the sender LIST — name + byte length + cache-path refs
+    // ONLY (never decoded data; the user's memory-window constraint).
+    LaunchedEffect(albumState.items) {
+        QuiltController.memoryPolicy.setAlbum(
+            albumState.items.map {
+                QuiltMemoryPolicy.QuiltRef(
+                    name = it.name,
+                    byteLength = it.byteLength,
+                    path = "files/quilts/${it.name}",
+                )
+            },
+        )
+    }
+
     // ── design pass P0-6: brief accent ✓ once a receive verifies ────────────
     var justReceived by remember { mutableStateOf(false) }
     var prevPhase by remember { mutableStateOf(QuiltController.Phase.IDLE) }
@@ -395,6 +445,12 @@ fun QuiltFrameStage() {
     val syncing = quiltState.phase == QuiltController.Phase.CONNECTING ||
         quiltState.phase == QuiltController.Phase.RECEIVING
     val offline = quiltState.phase == QuiltController.Phase.ERROR
+    // Switch-speedup §1-5: queued name (last-tap-wins) + the REAL transfer
+    // fraction for the progress ring (received bytes / manifest total).
+    val pendingName by QuiltController.pending.collectAsState()
+    val transferTotal = quiltState.manifest?.byteLength ?: 0L
+    val transferFraction =
+        if (transferTotal > 0) quiltState.receivedBytes.toFloat() / transferTotal else 0f
 
     SpatialView(
         modifier = Modifier.pointerInput(Unit) {
@@ -819,7 +875,13 @@ fun QuiltFrameStage() {
                                 contentAlignment = Alignment.Center,
                             ) {
                                 when {
-                                    syncing -> Spinner(size = 16.dp)
+                                    // Switch-speedup §1-5 three-state transfer
+                                    // feedback: queued (last-tap-wins) / real
+                                    // percentage ring / ✓ done (design §3.1-4:
+                                    // accent = active state only).
+                                    syncing && pendingName != null ->
+                                        IconQueue(size = 16.dp, color = labelSecondary())
+                                    syncing -> ProgressRing(fraction = transferFraction, size = 18.dp)
                                     justReceived -> IconCheck(size = 18.dp, color = QuiltTokens.accent)
                                     offline -> IconWarning(size = 16.dp)
                                     panelOpen -> IconChevronUp(size = 16.dp, color = labelSecondary())
@@ -1108,3 +1170,11 @@ internal fun displayQuiltName(raw: String): String {
     val trimmed = if (stem.length > 34) stem.take(18) + "…" + stem.takeLast(12) else stem
     return "$trimmed.$ext"
 }
+
+/**
+ * Switch-speedup §1-3: cap on how long the attach flow waits for the two
+ * centre-tile warm decodes before proceeding anyway (960-tier decode is
+ * ~100-300 ms/tile on the single worker ⇒ ~200-600 ms for two typical; the
+ * cap bounds the worst case so a slow disk never blocks a switch).
+ */
+private const val WARM_CENTER_TIMEOUT_MS = 1200L

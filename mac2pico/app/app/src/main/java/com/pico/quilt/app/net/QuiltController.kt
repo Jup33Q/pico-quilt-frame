@@ -1,5 +1,6 @@
 package com.pico.quilt.app.net
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.util.Log
 import com.pico.quilt.app.core.ParallaxCore
@@ -92,6 +93,15 @@ object QuiltController {
     var neighborPrefetchHook: ((nextName: String) -> Unit)? = null
 
     /**
+     * Hook the stage sets for memory-pressure degrade actions (switch-speedup
+     * §1-6 ladder): NO_PREFETCH ⇒ renderer stops prefetching; SHRUNK ⇒ budgets
+     * already halved inside [memoryPolicy] (renderer reads them live); RESET ⇒
+     * renderer must drop all decoded state and restart the current quilt.
+     */
+    @Volatile
+    var onDegradeHook: ((QuiltMemoryPolicy.Degrade) -> Unit)? = null
+
+    /**
      * Live album state for the quilt-selection panel (M1.3): entries come from
      * the sender's LIST frame (album mode bound to ~/Desktop/images), refreshed
      * by the stage on entry and by the watchdog every tick.
@@ -165,6 +175,36 @@ object QuiltController {
         appContext = context.applicationContext
         loadPlayMode()
         loadHostOverride()
+        registerTrimMemoryListener()
+    }
+
+    /**
+     * Memory-pressure degrade trigger (switch-speedup §1-6): on
+     * TRIM_MEMORY_RUNNING_LOW and worse, walk the [QuiltMemoryPolicy] ladder
+     * (stop prefetching → shrink budgets → reset) and notify the stage. The
+     * ladder is monotonic until an explicit [QuiltMemoryPolicy.recover];
+     * recovery wiring is a deliberate backlog item (device PSS evidence first).
+     */
+    private fun registerTrimMemoryListener() {
+        val ctx = appContext ?: return
+        runCatching {
+            ctx.registerComponentCallbacks(object : ComponentCallbacks2 {
+                override fun onTrimMemory(level: Int) {
+                    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                        val d = memoryPolicy.degrade("trim level=$level")
+                        onDegradeHook?.invoke(d)
+                    }
+                }
+
+                override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {}
+                override fun onLowMemory() {
+                    val d = memoryPolicy.degrade("onLowMemory")
+                    onDegradeHook?.invoke(d)
+                }
+            })
+        }.onFailure {
+            Log.w(TAG, "trim-memory listener registration failed: ${it.message}")
+        }
     }
 
     private fun cacheDir(): File =
@@ -213,6 +253,10 @@ object QuiltController {
             file = file,
             receivedBytes = file.length(),
         )
+        // window/prefetch init on startup restore too (prev/next = null until
+        // the first user switch; the neighbour prefetch is harmless no-op while
+        // the album LIST is still empty).
+        onQuiltVerified(name)
         return true
     }
 
@@ -225,27 +269,131 @@ object QuiltController {
      *   without a REQUEST; an album-mode sender waits for REQUEST, so a null
      *   name against album mode times out — callers should probe first).
      */
+    /**
+     * Start showing [name] (panel selection / ◁▷ / watchdog resync). Runs on a
+     * background thread; updates [state]. Returns immediately.
+     *
+     * Switch-speedup (2026-12-17, user "切换响应慢"):
+     *  1. **cache skip** — a quilt already on disk (file + `<name>.json`
+     *     manifest) skips the network entirely: sha256 is re-verified in the
+     *     background (~50-150 ms for 14 MB) and, on match, the state goes
+     *     straight to VERIFIED (the [restoreLast] path). A sha mismatch or an
+     *     unreadable cache falls back to the network receive. Log:
+     *     `cache hit, skipping transfer`.
+     *  2. **last-tap-wins queue** — the old in-progress guard DROPPED new
+     *     requests during a transfer ("快按 ◁▷/行点击无响应" root cause). Now
+     *     the latest name is kept in [pending] and started (single stream,
+     *     no batching) as soon as the current one verifies.
+     *  3. **already-shown no-op** — re-selecting the displayed quilt while
+     *     VERIFIED does nothing (no pointless rebuild/transfer).
+     *
+     * @param name album-mode selection (M1.3): sent as REQUEST {"name":X};
+     *   null keeps the legacy behaviour (--file sender auto-sends file[0]
+     *   without a REQUEST; an album-mode sender waits for REQUEST, so a null
+     *   name against album mode times out — callers should probe first).
+     */
     @Synchronized
     fun startReceive(name: String? = null) {
         val current = _state.value
-        if (current.phase == Phase.CONNECTING || current.phase == Phase.RECEIVING) {
-            Log.i(TAG, "receive already in progress, ignoring")
+        if (current.phase == Phase.CONNECTING || current.phase == Phase.RECEIVING || checkingCache) {
+            if (name != null && name != current.manifest?.name) {
+                pendingName = name
+                _pending.value = name
+                Log.i(TAG, "receive in progress → queued (last-tap-wins): $name")
+            } else {
+                Log.i(TAG, "receive already in progress, ignoring")
+            }
+            return
+        }
+        if (name != null && current.phase == Phase.VERIFIED && name == current.manifest?.name) {
+            Log.i(TAG, "already showing '$name', ignoring (no rebuild)")
             return
         }
         if (name != null) lastRequestedName = name
+        // ── cache skip: verify-then-attach without the network round-trip ──
+        if (name != null) {
+            val file = cachedFile(name)
+            val json = File(quiltsDir(), "$name.json")
+            if (file != null && file.isFile && json.isFile) {
+                checkingCache = true
+                Log.i(TAG, "cache check: $name (${file.length()} bytes) — transfer skipped if sha256 OK")
+                Thread(
+                    { verifyCachedAndAttach(name, file, json) },
+                    "quilt-cache-check",
+                ).apply { isDaemon = true }.start()
+                return
+            }
+        }
+        startNetworkReceive(name)
+    }
+
+    /**
+     * Background cache verification (see [startReceive] item 1): sha256 of the
+     * cached file vs the cached manifest. Match ⇒ VERIFIED state + window
+     * update + neighbour prefetch hook. Any failure ⇒ network fallback.
+     */
+    private fun verifyCachedAndAttach(name: String, file: File, json: File) {
+        val t0 = System.currentTimeMillis()
+        try {
+            val manifest = QuiltManifest.fromJson(json.readText())
+            val actual = sha256Of(file)
+            if (actual != null && actual.equals(manifest.sha256, ignoreCase = true)) {
+                runCatching { lastQuiltMarker().writeText(name) }
+                val ms = System.currentTimeMillis() - t0
+                Log.i(TAG, "cache hit, skipping transfer: $name sha256 OK ${file.length()} bytes in ${ms}ms")
+                _state.value = UiState(
+                    phase = Phase.VERIFIED,
+                    manifest = manifest,
+                    file = file,
+                    receivedBytes = file.length(),
+                )
+                onQuiltVerified(manifest.name)
+            } else {
+                Log.w(TAG, "cache sha256 mismatch for $name → network fallback")
+                startNetworkReceive(name)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "cache check failed for $name: ${e.message} → network fallback")
+            startNetworkReceive(name)
+        } finally {
+            checkingCache = false
+            drainPending()
+        }
+    }
+
+    /**
+     * Last-tap-wins drain: start the queued request when (and only when)
+     * nothing is running. Called after every terminal state change of a
+     * transfer (network onDone / cache verify). Single stream is preserved —
+     * only the LATEST pending name survives ([pendingName] is overwritten).
+     */
+    @Synchronized
+    private fun drainPending() {
+        val phase = _state.value.phase
+        if (phase == Phase.CONNECTING || phase == Phase.RECEIVING || checkingCache) return
+        val p = pendingName ?: return
+        pendingName = null
+        _pending.value = null
+        Log.i(TAG, "queue drain (last-tap-wins): $p")
+        startReceive(p)
+    }
+
+    /** Network receive path (the original M1.1 transfer), with segment timing. */
+    private fun startNetworkReceive(name: String?) {
+        val t0 = System.currentTimeMillis()
         val requestJson = name?.let { MiniJson.stringify(mapOf("name" to it)) }
         _state.value = UiState(phase = Phase.CONNECTING)
         Thread {
             val transport = QuiltTransport(host, port)
             try {
                 _state.value = _state.value.copy(phase = Phase.RECEIVING)
-                Log.i(TAG, "connecting to $host:$port … (name=${name ?: "<auto>"})")
+                Log.i(TAG, "connecting to $host:$port … (name=${name ?: "<auto>"}) +${System.currentTimeMillis() - t0}ms")
                 val received = transport.receive(
                     cacheDir = cacheDir(),
                     requestJson = requestJson,
                     listener = object : QuiltTransport.Listener {
                         override fun onHello(json: String) {
-                            Log.i(TAG, "HELLO $json")
+                            Log.i(TAG, "HELLO $json +${System.currentTimeMillis() - t0}ms")
                         }
 
                         override fun onManifest(manifest: QuiltManifest) {
@@ -254,7 +402,7 @@ object QuiltController {
                                 "MANIFEST ${manifest.name} ${manifest.cols}x${manifest.rows} " +
                                     "tile ${manifest.tileWidth}x${manifest.tileHeight} " +
                                     "nMax ${manifest.nMax} bytes ${manifest.byteLength} " +
-                                    "sha256 ${manifest.sha256}",
+                                    "sha256 ${manifest.sha256} +${System.currentTimeMillis() - t0}ms",
                             )
                             _state.value = _state.value.copy(manifest = manifest)
                         }
@@ -276,7 +424,8 @@ object QuiltController {
                             Log.i(
                                 TAG,
                                 "RECEIVED ${received.manifest.name} ${received.bytesReceived} bytes " +
-                                    "sha256 OK → ${received.file.absolutePath}",
+                                    "sha256 OK → ${received.file.absolutePath} " +
+                                    "(+${System.currentTimeMillis() - t0}ms total)",
                             )
                             _state.value = UiState(
                                 phase = Phase.VERIFIED,
@@ -284,6 +433,8 @@ object QuiltController {
                                 file = received.file,
                                 receivedBytes = received.bytesReceived,
                             )
+                            onQuiltVerified(received.manifest.name)
+                            drainPending()
                         }
 
                         override fun onError(stage: String, message: String) {
@@ -300,6 +451,50 @@ object QuiltController {
                 )
             }
         }.apply { this.name = "quilt-receive"; isDaemon = true }.start()
+    }
+
+    /** Streaming SHA-256 (lowercase hex) of a cached quilt file; null on error. */
+    private fun sha256Of(file: File): String? = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val r = input.read(buf)
+                if (r < 0) break
+                digest.update(buf, 0, r)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
+    /**
+     * Memory-window update after a quilt reaches VERIFIED (switch-speedup
+     * §1-6): previous = the quilt just left, next = the peeked successor
+     * (sequential: LIST order wrap; shuffle: the pre-picked name — refs only,
+     * [QuiltMemoryPolicy] enforces the invariants). The neighbour prefetch
+     * hook fires so the renderer can warm the successor's centre tiles
+     * (budget-gated; only possible when the successor is already cached).
+     */
+    private fun onQuiltVerified(name: String) {
+        runCatching {
+            val names = _album.value.items.map { it.name }
+            val idx = names.indexOf(name)
+            val next: String? = when {
+                names.size < 2 -> null
+                _playMode.value == PlayMode.SHUFFLE ->
+                    pickNextIndex(idx, names.size, 1, true) { n -> kotlin.random.Random.nextInt(n) }
+                        .takeIf { it >= 0 && it != idx }
+                        ?.let { names[it] }
+                idx >= 0 -> names[(idx + 1) % names.size]
+                else -> names.firstOrNull { it != name }
+            }
+            peekedNextName = next
+            memoryPolicy.onSwitch(name, lastVerifiedName?.takeIf { it != name }, next)
+            lastVerifiedName = name
+            next?.let { neighborPrefetchHook?.invoke(it) }
+        }.onFailure {
+            Log.w(TAG, "window update failed for $name: ${it.message}")
+        }
     }
 
     /**
@@ -480,6 +675,16 @@ object QuiltController {
      */
     fun step(delta: Int) {
         val names = _album.value.items.map { it.name }
+        // Window consistency (switch-speedup §1-6): a forward step (▷, or any
+        // delta >= 0 in shuffle) uses the PEEKED successor when one exists —
+        // the same name the window/prefetch already committed to. The peek is
+        // consumed here; the next onQuiltVerified re-peeks from the new current.
+        val peek = peekedNextName
+        if (delta >= 0 && peek != null && names.contains(peek)) {
+            peekedNextName = null
+            startReceive(peek)
+            return
+        }
         val current = names.indexOfFirst { it == _state.value.manifest?.name }
         val next = pickNextIndex(
             current,

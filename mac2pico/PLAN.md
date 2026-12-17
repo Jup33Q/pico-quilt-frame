@@ -796,3 +796,15 @@ mac2pico/
     接收 quilt 切回也全量 TCP + sha 验证；② attach 后首帧 2 个 tile 区域解码（~0.3–0.6 s）
     在关键路径、期间开口空纹理。下相 §1：测量归因 + 缓存跳过 + attach 预取 + 不闪白。
     ACTIVATION_PROMPT.md 重写（切换提速 = ①，per-eye 产品化 = ②…）。
+
+## §7-62（2026-12-17 15:0x）切换提速 + 竞态修复 + GitHub 公开
+
+切换提速全项落地（缓存跳过 13–34 ms sha / last-tap-wins 队列 / warm 不闪白 /
+ProgressRing+IconQueue 三态 / 分段计时 / QuiltMemoryPolicy 接线：L0 引用 +
+字节预算 LRU 24/40 MB + L2 邻居预算门控预取 + trim 降级阶梯）；两竞态修复 =
+stereo flips 竞态（stereo effect 用自己的 manifest 派生 flips；rev 语义裁决：
+rev 只影响物理栅格不影响 views 序号顺序）+ mono warm 鬼影（prepareQuilt 先
+失效视图号键控缓存再 warm——stale 视图号缓存跨 quilt 常驻两度踩中，切换链
+第一动作必须失效）。GitHub 公开 Jup33Q/pico-quilt-frame（代码+文档，MIT +
+THIRD-PARTY-NOTICES；push 走 127.0.0.1:7890 代理）。87 tests 绿；用户采纳
+切换方案 + 复确认视差正确/鬼影消失。CODE_REVIEW §8。
