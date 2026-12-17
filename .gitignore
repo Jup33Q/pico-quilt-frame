@@ -1,0 +1,27 @@
+# ── build/toolchain caches (huge, reproducible) ──────────────────────────
+.cache/
+**/.gradle/
+**/build/
+**/node_modules/
+**/_build/
+**/deps/
+**/.hex/
+mac2pico/sender/.cache/
+m0-web-demo/.cache/
+
+# ── binaries / artifacts ─────────────────────────────────────────────────
+*.apk
+*.aar
+mac2pico/sender/quilt-sender
+
+# ── excluded by user decision (2026-12-17 GitHub push): repo = code+docs ──
+# evidence screenshots (incl. real-room VST photos) / web demo / quilt originals
+/evidence/
+mac2pico/evidence/
+m0-web-demo/
+
+# ── local config / OS junk ───────────────────────────────────────────────
+local.properties
+.DS_Store
+*.iml
+.idea/

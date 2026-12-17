@@ -1,0 +1,60 @@
+{
+  "_docs": {
+    "purpose": "Parametric picture-frame parameters — SINGLE SOURCE OF TRUTH reused by Blender (mac2pico/blender/gen_frame.py), the web harness (M2.1 border/standoff preview) and the PICO app (M2.2+ frame.glb placement).",
+    "units": "centimetres (cm); angles in degrees; colours as #RRGGBB",
+    "coordinate_convention": "glTF export convention after Blender bake: +Y up, frame CENTER at origin, frame face toward -Y (viewer side), wall plane at +Y. Blender scene builds Z-up; gen_frame.py handles the axis mapping.",
+    "field_semantics": {
+      "outerWidth": "overall outer frame width W (cm)",
+      "outerHeight": "overall outer frame height H (cm)",
+      "edgeWidth": "border (moulding) width, in-plane (cm)",
+      "edgeProfile": "border cross-section: flat | round | bevel",
+      "edgeDepth": "border depth, i.e. how far the frame sticks out toward the viewer (cm)",
+      "mat": "optional inner mat board; width = visible border width per side around the artwork opening (cm)",
+      "standoff": "gap between frame BACK and the wall (cm); wall sits at +Y beyond the frame back",
+      "hanging": "hanging hardware on the frame back: points = 1 (centre) or 2; xSpread = half-distance between the two points as a fraction of outerWidth; insetFromTop = distance of the hanging line below the frame top edge (cm)",
+      "viewCenterHeight": "height of the artwork centre above the floor when hung (cm) — used by M2.2 placement and web preview, NOT baked into the GLB geometry",
+      "artwork": "reference only: the quilt art the frame is sized for (cols×rows×tile is irrelevant here; aspect must match the quilt)"
+    },
+    "validation": "gen_frame.py asserts the exported GLB bounding box equals outerWidth×outerHeight (±0.01 cm) and echoes vertex/face counts; changing a parameter = re-run the script, never hand-model."
+  },
+
+  "schema": 1,
+  "units": "cm",
+
+  "defaults": {
+    "edgeProfile": "flat",
+    "mat": { "enabled": false, "width": 0, "color": "#f5f1e8" },
+    "standoff": 2.0,
+    "hanging": { "points": 2, "xSpread": 0.25, "insetFromTop": 8.0 },
+    "viewCenterHeight": 150.0
+  },
+
+  "variants": {
+    "60x80": {
+      "name": "60x80",
+      "outerWidth": 60.0,
+      "outerHeight": 80.0,
+      "edgeWidth": 4.0,
+      "edgeProfile": "flat",
+      "edgeDepth": 3.5,
+      "mat": { "enabled": true, "width": 6.0, "color": "#f5f1e8" },
+      "standoff": 2.5,
+      "hanging": { "points": 2, "xSpread": 0.25, "insetFromTop": 8.0 },
+      "viewCenterHeight": 150.0,
+      "artwork": { "description": "7x8 quilt, tile aspect 0.56 → opening ≈ 44×64 cm art area (0.56 aspect within tolerance)" }
+    },
+    "100x140": {
+      "name": "100x140",
+      "outerWidth": 100.0,
+      "outerHeight": 140.0,
+      "edgeWidth": 6.0,
+      "edgeProfile": "bevel",
+      "edgeDepth": 5.0,
+      "mat": { "enabled": true, "width": 10.0, "color": "#efe9dc" },
+      "standoff": 3.5,
+      "hanging": { "points": 2, "xSpread": 0.22, "insetFromTop": 12.0 },
+      "viewCenterHeight": 148.0,
+      "artwork": { "description": "large-format print; opening ≈ 68×108 cm" }
+    }
+  }
+}

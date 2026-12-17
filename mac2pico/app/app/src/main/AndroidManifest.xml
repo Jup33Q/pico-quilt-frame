@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- M1.1: TCP receive from the Mac quilt-sender (Network framework) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Eye tracking (HMD_EYE_DESIGN §1.2 permission chain, official docs):
+         runtime permission — must ALSO be requested dynamically at runtime
+         (ContextCompat/ActivityCompat) and requires the headset setting
+         设置>实验室>视线追踪 + system calibration. EyeTrackingProvider only
+         emits in Full Space (supportState NOT_IN_FULL_SPACE under Shared
+         Space WindowContainer). -->
+    <uses-permission android:name="com.picovr.permission.EYE_TRACKING" />
+
+    <application
+        android:name=".platform.SpatialApplication"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_spatial_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_spatial_launcher"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.picoquiltappTheme"
+        tools:targetApi="31">
+
+        <activity
+            android:name=".platform.LaunchActivity"
+            android:exported="true"
+            android:theme="@style/Theme.picoquiltappTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Volumetric DefaultWindowContainer Configuration（Shared Space 重构，
+                 SHARESPACE_DESIGN.md，2026-12-16）
+
+                 容器层从 Stage 迁到 WindowContainer：官方 SpaceState 规则「应用打开
+                 Stage 即运行在 Full Space」⇒ Shared Space（多应用共存）只能经
+                 WindowContainer 到达。Main.kt 同步由 DefaultStage 改为
+                 DefaultWindowContainer；二者必须匹配（否则 SpatialActivityDelegate
+                 报 "You cannot merely register non-default containers in the
+                 Manifest" 崩溃）。键值表对照 pico-cli volumetric 模板 6.3.4 与
+                 developer.picoxr.com register-window-containers 文档。
+
+                 VST 硬约束的处理（原 stage.style=1 Mixed 的等价语义）：
+                 `pico.spatial.stage.*` 是 Stage 专属键，WindowContainer 不使用 ⇒
+                 原「style=1 不动」的字面约束随 Stage 移除而失效；但**产品需求
+                 「VST 透视背景」由 Shared Space 内建真实环境透视保留**
+                 （materialbackground=0 ⇒ 无 Material.Regular 底，真实环境透出）。
+                 透视等价性须真机实证（开口内 quilt 不透视穿底 + 房间可见）后才算
+                 守住硬约束意图；不等价 ⇒ 停报用户裁决。历史决策记录保留：
+                 PLAN §7-31（Mixed 修订）/ §7-34（emulator 实证）；ops runbook
+                 skills/pico-quilt-ops.md §4（emulator VST 重启配方）。 -->
+
+            <!-- The unique name/id of the default WindowContainer -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.id"
+                android:value="QuiltWindow" />
+
+            <!-- Form/style of the WindowContainer
+                 "0": Form.Automatic (system default, currently Planar)
+                 "1": Form.Planar — plane with default depth (2D-first)
+                 "2": Form.Volumetric — volume allowing custom depth (3D content)
+                 quilt 相框是 3D 内容（SpatialView + 两邻混合 + 头姿视差）⇒ 2。 -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.style"
+                android:value="2" />
+
+            <!-- Default size "[width]x[height]x[depth]"（dp 除非另指定）。
+                 真机实测（2026-12-17，PB3210MGLC040371B）：960 dp ≈ 0.768 m
+                 ⇒ 空间密度 0.8 mm/dp（1250 dp/m，运行时 PhysicalLengthConverter
+                 权威）。WindowContainer 内容界外裁切 ⇒ 窗口必须容纳全部内容：
+                 相框外缘 0.454×0.82 m（居中）+ 面板堆栈下探 −0.738 m + 设置
+                 面板右缘 +0.392 m ⇒ 预算 1250×2100×500 dp = 1.0×1.68×0.4 m
+                 （各轴余量 ≥0.1 m；SHARESPACE_DESIGN §3 R4）。 -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.defaultsize"
+                android:value="1250x2100x500" />
+            <meta-data
+                android:name="pico.spatial.windowcontainer.defaultsize.unit"
+                android:value="dp" />
+
+            <!-- Resize type "0":Automatic(ContentMinSize) "1":ContentMinSize "2":ContentSize -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.resizetype"
+                android:value="0" />
+
+            <!-- Resize restriction "0":NonUniformResizable "1":UniformResizable -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.resizerestriction"
+                android:value="0" />
+
+            <!-- World scale "0":Automatic(Dynamic) "1":Dynamic "2":Fixed
+                 相框 = 固定物理尺寸挂画语义 ⇒ Fixed（随距离变小，符合真实挂画）。 -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.worldscaletype"
+                android:value="2" />
+
+            <!-- Caption bar "0":Default(always visible) "1":AutomaticHide -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.captionbar"
+                android:value="0" />
+
+            <!-- Material background "0":false(无底，真实环境/VST 透出) "1":true(Material.Regular)
+                 VST 透视需求 ⇒ 0（无虚拟底，Shared Space 真实环境背景透出）。 -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.materialbackground"
+                android:value="0" />
+
+            <!-- Volume alignment "0":Gravity "1":Tilted -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.volumealignment"
+                android:value="0" />
+
+            <!-- Volume base panel "0":Default(visible) "1":None(hidden) -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.volumebasepanel"
+                android:value="0" />
+
+        </activity>
+
+        <meta-data android:name="icon.3d.list" android:resource="@array/icon_3d_list" />
+        <meta-data android:name="icon.sdf.list" android:resource="@array/icon_sdf_list" />
+    </application>
+
+</manifest>
