@@ -11,6 +11,12 @@ quilt 图像 → app 区域解码逐视角 tile 渲染 → 头姿视差（M0 数
 | `ACTIVATION_PROMPT_*.md` | 各阶段工作交接提示词存档（历史会话上下文） |
 | `PLAN.md` / `RESEARCH.md` | 总计划与决策日志（§7 编号）/ 前期调研 |
 
+## License
+
+[MIT](LICENSE)（最宽泛的宽松许可，用户 2026-12-17 裁决）。涉及 Looking Glass
+生态的衍生关系与 PICO SDK 等第三方条款见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
+——本仓库**未复制任何 Looking Glass 源代码**；如后续引入异许可代码须单独登记。
+
 ## Quilt 示例（Looking Glass Blocks）
 
 本项目 quilt = 透镜光栅条栅图，文件名尾缀 `_qs<C>x<R>a<A>`（如 `_qs7x8a0.56` =
