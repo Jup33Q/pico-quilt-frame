@@ -14,12 +14,24 @@ import com.pico.quilt.app.net.MiniJson
  * View-order truth (user decision 2026-12-16): playback order follows the
  * drift-viewer forward order (= source frame numbers ascending); some images in
  * ~/Desktop/images were stitched with the order reversed. The registry records
- * which variant each quilt was stitched as, and the renderer applies the
- * matching M0.1 flips (ParallaxCore.Flips) so the 1-D view-number sequence
- * plays in the correct direction:
+ * which variant each quilt was stitched as.
+ *
+ * ⚠️ APP-FLIPS RULING (user, 2026-12-17 15:1x): reversed180 is a PRODUCTION-
+ * SIDE remedy — the drawthings video generation had the reference images'
+ * left/right viewpoints swapped, and the reverse stitch compensated for it,
+ * so the FINAL quilt image is already in correct canonical order. Applying
+ * app-level flips to it would DOUBLE-correct (mirror + reverse the playback
+ * = the user-reported "有些图像的左右视差收到了rev标注的影响" inverted
+ * stereo). Therefore REVERSED180 ⇒ Flips.NONE: every quilt renders
+ * canonically, rev and non-rev alike. The registry itself stays as the
+ * detection record (audit); detect-variant.py's permutation results remain
+ * valid facts about the STITCHING, not instructions for the app.
+ *
+ * App flips mapping (post-ruling):
  *
  *   canonical    → Flips.NONE
- *   reversed180  → Flips.BOTH   (flipX + flipY = 180° variant = reversed n)
+ *   reversed180  → Flips.NONE   (production-side remedy already baked in;
+ *                               user ruling 2026-12-17 — do NOT re-correct)
  *   colflip      → Flips.MIRROR_X
  *   topfirst     → Flips.MIRROR_Y
  *
@@ -50,9 +62,15 @@ object VariantRegistry {
         return out
     }
 
-    /** Variant → M0.1 flips (HANDOFF §3 mapping table). Null variant = canonical. */
+    /**
+     * Variant → M0.1 flips (HANDOFF §3 mapping table, amended by the
+     * 2026-12-17 app-flips ruling — see module KDoc). Null variant =
+     * canonical. REVERSED180 ⇒ NONE: the reverse stitch was a production
+     * remedy; the final quilt is already canonical and must NOT be
+     * double-corrected.
+     */
     fun flipsFor(variant: Variant?): ParallaxCore.Flips = when (variant) {
-        Variant.REVERSED180 -> ParallaxCore.Flips.BOTH
+        Variant.REVERSED180 -> ParallaxCore.Flips.NONE
         Variant.COLFLIP -> ParallaxCore.Flips.MIRROR_X
         Variant.TOPFIRST -> ParallaxCore.Flips.MIRROR_Y
         else -> ParallaxCore.Flips.NONE

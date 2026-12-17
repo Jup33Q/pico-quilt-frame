@@ -243,3 +243,25 @@ marker 后用户复确认「现在好了」。设备 PB3210MGLC040371B / Shared 
   （ProgressRing/IconQueue）、QuiltMemoryPolicyTest（新）。
 - **mono 视差数学（M0 只读）与 stereo 视觉语义零改动**；提速全部在缓存/
   调度/UI 层。
+
+## 9. 2026-12-17 15:1x rev 语义终裁（用户裁决，推翻 §8-2 interim 理解）
+
+- **用户裁决**：reversed180 = **生成端补救**——drawthings 视频生成时参考图
+  左右视角放反，倒序拼接是对该错误的补偿 ⇒ **最终 quilt 图像已是正确的
+  canonical 顺序，rev 标签与 app 渲染无关**。「rev 标签不应该影响物理栅格的
+  存储位置，rev 和不 rev 的渲染方式是一样的」。
+- **§8-2 interim 理解作废**（「rev 只影响物理栅格存储」）：检测器 56/56 的
+  reversed180 置换 = **生成端补救的痕迹**（源帧视角放反 + 倒序拼接 ⇒ 单元
+  格↔源帧标签呈 H4 置换），**不是最终图的渲染属性**。旧映射 reversed180 →
+  flipsBOTH = **二次矫正**：把已正确的 canonical 图再镜像+反转 ⇒ 播放顺序
+  反向 + 立体左右视差反向 = 用户报「有些图像的左右视差收到了 rev 标注的影响」
+  的根因（canonical quilt 一直正确，故只有 rev180 四张显形）。
+- **修复**：`VariantRegistry.flipsFor(REVERSED180)` BOTH → **NONE**（KDoc +
+  测试同步；style-contract 断言 BOTH→NONE）；renderer.flips KDoc / README §6
+  变体表 + 接线段更新（M1.3 旧复拍作废声明）。mono 与 stereo 经同一
+  flipsFor 源 ⇒ 自动一致（一律 canonical）。
+- **保留**：quilt-variants.json 注册表（检测记录/审计——detect-variant.py 的
+  置换结果仍是拼接事实）；COLFLIP/TOPFIRST 映射未动（语料未出现；若未来
+  出现需再与用户确认是否同属生成端补救）。
+- **待用户头显复确认**：style-contract / 到末帧之间-s221918974 / 十八条礁鱼 /
+  多层立体剪纸 四张 rev180 quilt 的 stereo（不再左右反）+ mono 播放方向自然。

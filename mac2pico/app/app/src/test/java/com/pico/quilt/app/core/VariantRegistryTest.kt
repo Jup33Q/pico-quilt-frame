@@ -11,8 +11,11 @@ import java.io.File
  * Truth source: mac2pico/quilt-variants.json (detect-variant.py output,
  * 8/8 exact=56/56). The app bundles a copy in assets/quilt-variants.json;
  * this test asserts the copy is byte-identical to the truth file and that
- * the parse/mapping table matches the HANDOFF §3 decision:
- *   canonical→NONE, reversed180→BOTH, colflip→MIRROR_X, topfirst→MIRROR_Y.
+ * the parse/mapping table matches the HANDOFF §3 decision AMENDED by the
+ * 2026-12-17 app-flips ruling (reversed180 = production-side remedy, the
+ * final quilt is already canonical — do NOT double-correct):
+ *   canonical→NONE, reversed180→NONE (ruling), colflip→MIRROR_X,
+ *   topfirst→MIRROR_Y.
  */
 class VariantRegistryTest {
 
@@ -78,7 +81,12 @@ class VariantRegistryTest {
     @Test
     fun variantToFlipsMappingMatchesHandoff() {
         assertEquals(ParallaxCore.Flips.NONE, VariantRegistry.flipsFor(VariantRegistry.Variant.CANONICAL))
-        assertEquals(ParallaxCore.Flips.BOTH, VariantRegistry.flipsFor(VariantRegistry.Variant.REVERSED180))
+        // User ruling 2026-12-17 15:1x: reversed180 is a production-side
+        // remedy (drawthings reference viewpoints were swapped; the reverse
+        // stitch compensated) — the FINAL quilt is already canonical, so the
+        // app must NOT apply flips (doing so double-corrects ⇒ inverted
+        // playback / left-right-reversed stereo).
+        assertEquals(ParallaxCore.Flips.NONE, VariantRegistry.flipsFor(VariantRegistry.Variant.REVERSED180))
         assertEquals(ParallaxCore.Flips.MIRROR_X, VariantRegistry.flipsFor(VariantRegistry.Variant.COLFLIP))
         assertEquals(ParallaxCore.Flips.MIRROR_Y, VariantRegistry.flipsFor(VariantRegistry.Variant.TOPFIRST))
         // null variant = canonical fallback
@@ -90,8 +98,10 @@ class VariantRegistryTest {
         val reg = VariantRegistry.parse(truthFile().readText())
         assertEquals(ParallaxCore.Flips.NONE, VariantRegistry.flipsForName("no-such-quilt_qs1x1a1.0.jpg", reg))
         // registry entries resolve through the same mapping
+        // style-contract is REVERSED180 in the registry ⇒ NONE per the
+        // 2026-12-17 ruling (was BOTH before — the double-correction bug).
         assertEquals(
-            ParallaxCore.Flips.BOTH,
+            ParallaxCore.Flips.NONE,
             VariantRegistry.flipsForName("style-contract_qs7x8a0.56.jpg", reg),
         )
     }

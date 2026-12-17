@@ -808,3 +808,11 @@ rev 只影响物理栅格不影响 views 序号顺序）+ mono warm 鬼影（pre
 第一动作必须失效）。GitHub 公开 Jup33Q/pico-quilt-frame（代码+文档，MIT +
 THIRD-PARTY-NOTICES；push 走 127.0.0.1:7890 代理）。87 tests 绿；用户采纳
 切换方案 + 复确认视差正确/鬼影消失。CODE_REVIEW §8。
+
+## §7-63（2026-12-17 15:1x）rev 语义终裁：reversed180 → 一律 canonical
+
+用户裁决：reversed180 = 生成端补救（drawthings 参考图左右视角放反 → 倒序拼接
+补偿），最终 quilt 已 canonical，与 app 渲染无关；rev 与 non-rev 渲染方式一致。
+旧映射 flipsBOTH = 二次矫正（= 用户报「有些图像左右视差受 rev 影响」根因；
+检测器 56/56 置换 = 补救痕迹非渲染属性）。修复：flipsFor(REVERSED180)→NONE
+（测试同步）；注册表保留作检测记录。CODE_REVIEW §9。

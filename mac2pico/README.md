@@ -169,7 +169,7 @@ quilt 文件名网格语义 = M0.1（`_qs<C>x<R>a<A>` 后缀、case-insensitive�
 | quilt | 变体 | app flips |
 |---|---|---|
 | 到末帧之间-s804198892 / -s3635941963、single-continuous-shot-same、第一人称竞速座舱视角 | canonical | `Flips.NONE` |
-| 到末帧之间-s221918974、**style-contract**、十八条礁鱼保持原位、这是一个多层立体剪纸场景 | **reversed180** | `Flips.BOTH`（flipX+flipY） |
+| 到末帧之间-s221918974、**style-contract**、十八条礁鱼保持原位、这是一个多层立体剪纸场景 | **reversed180** | `Flips.NONE`（⚠️ 2026-12-17 用户裁决：reversed180 = 生成端补救——drawthings 生成时参考图左右视角放反、倒序拼接补偿，**最终 quilt 已是 canonical**；app 再应用 flips = 二次矫正 ⇒ 播放反向/立体左右反。注册表保留作检测记录） |
 | christmas_depth、colored-pencil-illustration-style、dreamy-shadertoy-inspired-fantasy、steampunk-anime-style（2026-12-16 桌面 .hop 批次） | canonical（依据 studio sidecar `viewOrderReversed: false`；无源帧集可跑 detect-variant） | `Flips.NONE` |
 | DepthGenDemo1（.hop 批次唯一图，补标准尾缀）、subject_gs、subject_gs-2（hop 解压文件夹清理救援；2016×4096 = 288×512 tile 第三档；"(1)" 副本改名 -2 以过 sender 尾缀正则） | canonical（sidecar 同依据） | `Flips.NONE` |
 | （语料未出现，代码覆盖） | colflip | `Flips.MIRROR_X` |
@@ -177,7 +177,11 @@ quilt 文件名网格语义 = M0.1（`_qs<C>x<R>a<A>` 后缀、case-insensitive�
 
 接线：assets/quilt-variants.json（与真相源字节一致，`VariantRegistryTest` 断言）→
 `QuiltController.flipsFor(name)` → `renderer.flips`（未注册名 → canonical 兜底 + 告警）。
-M1.2 五项证据已按真实变体（style-contract = reversed180）复拍（PLAN §7-33）。
+M1.2 五项证据曾按 M1.3 旧映射（reversed180 → `Flips.BOTH`）复拍（PLAN §7-33）；
+**2026-12-17 裁决后该复拍作废**——reversed180 现为 `Flips.NONE`（生成端补救，
+最终图已 canonical），mono 与 stereo 一律 canonical 渲染（rev 与 non-rev 渲染
+方式一致）。注册表文件保留作检测记录（detect-variant.py 的置换结果仍是拼接
+事实，但不再是 app 渲染指令）。
 
 ## 7. 验收对照（M1.0–M1.3）
 

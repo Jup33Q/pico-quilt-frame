@@ -119,9 +119,11 @@ class QuiltFrameRenderer {
 
     /**
      * M0.1 flips for the current quilt. Set from the variant registry
-     * (QuiltController.flipsFor, M1.3): canonical→NONE, reversed180→BOTH,
-     * colflip→MIRROR_X, topfirst→MIRROR_Y. Changing this invalidates the crop
-     * textures — callers must rebuild geometry (attachQuiltAssets) afterwards.
+     * (QuiltController.flipsFor, M1.3; amended 2026-12-17 ruling:
+     * canonical→NONE, reversed180→NONE — production-side remedy, never
+     * double-correct; colflip→MIRROR_X, topfirst→MIRROR_Y). Changing this
+     * invalidates the crop textures — callers must rebuild geometry
+     * (attachQuiltAssets) afterwards.
      */
     var flips: ParallaxCore.Flips? = null
 
